@@ -1,6 +1,7 @@
 package com.fasterxml.jackson.core.read;
 
 import com.fasterxml.jackson.core.*;
+import com.fasterxml.jackson.core.exc.StreamConstraintsException;
 import com.fasterxml.jackson.core.json.JsonReadFeature;
 
 /**
@@ -105,7 +106,107 @@ public class ArrayParsingTest
         _testNotMissingValueByEnablingFeature(true);
         _testNotMissingValueByEnablingFeature(false);
     }
-    
+
+    public void testDeepNesting() throws Exception
+    {
+        final String DOC = createDeepNestedDoc(1050);
+        try (JsonParser jp = createParserUsingStream(new JsonFactory(), DOC, "UTF-8")) {
+            JsonToken jt;
+            while ((jt = jp.nextToken()) != null) {
+
+            }
+            fail("expected StreamConstraintsException");
+        } catch (StreamConstraintsException e) {
+            assertEquals("Depth (1001) exceeds the maximum allowed nesting depth (1000)", e.getMessage());
+        }
+    }
+
+    // [core#943]: verify nesting depth is enforced by every parser backend,
+    // not just the byte-based streaming one
+    public void testDeepNestingAllBackends() throws Exception
+    {
+        final String DOC = createDeepNestedDoc(1050);
+        for (int mode : ALL_MODES) {
+            JsonParser p = createParser(newStreamFactory(), mode, DOC);
+            try {
+                while (p.nextToken() != null) { }
+                fail("expected StreamConstraintsException for mode "+mode);
+            } catch (StreamConstraintsException e) {
+                verifyException(e, "Depth (1001) exceeds the maximum allowed nesting depth (1000)");
+            }
+            p.close();
+        }
+    }
+
+    // Verify the limit does not trigger for documents that stay at (or below)
+    // the maximum allowed depth: no false positives
+    public void testNestingDepthAtMaximum() throws Exception
+    {
+        final String DOC = createNestedArrayDoc(StreamReadConstraints.DEFAULT_MAX_DEPTH);
+        for (int mode : ALL_MODES) {
+            JsonParser p = createParser(newStreamFactory(), mode, DOC);
+            int arrays = 0;
+            JsonToken t;
+            while ((t = p.nextToken()) != null) {
+                if (t == JsonToken.START_ARRAY) {
+                    ++arrays;
+                }
+            }
+            assertEquals(StreamReadConstraints.DEFAULT_MAX_DEPTH, arrays);
+            p.close();
+        }
+
+        // and one deeper than the maximum must fail
+        final String TOO_DEEP = createNestedArrayDoc(StreamReadConstraints.DEFAULT_MAX_DEPTH + 1);
+        for (int mode : ALL_MODES) {
+            JsonParser p = createParser(newStreamFactory(), mode, TOO_DEEP);
+            try {
+                while (p.nextToken() != null) { }
+                fail("expected StreamConstraintsException for mode "+mode);
+            } catch (StreamConstraintsException e) {
+                verifyException(e, "Depth (1001) exceeds the maximum allowed nesting depth (1000)");
+            }
+            p.close();
+        }
+    }
+
+    // Verify the limit is configurable via `StreamReadConstraints`
+    public void testCustomMaxNestingDepth() throws Exception
+    {
+        final JsonFactory f = new JsonFactoryBuilder()
+                .streamReadConstraints(StreamReadConstraints.builder().maxNestingDepth(10).build())
+                .build();
+
+        // exactly at the custom limit: fine
+        for (int mode : ALL_MODES) {
+            JsonParser p = createParser(f, mode, createNestedArrayDoc(10));
+            while (p.nextToken() != null) { }
+            p.close();
+        }
+
+        // one past it: fails
+        for (int mode : ALL_MODES) {
+            JsonParser p = createParser(f, mode, createNestedArrayDoc(11));
+            try {
+                while (p.nextToken() != null) { }
+                fail("expected StreamConstraintsException for mode "+mode);
+            } catch (StreamConstraintsException e) {
+                verifyException(e, "Depth (11) exceeds the maximum allowed nesting depth (10)");
+            }
+            p.close();
+        }
+
+        // ... and a document that would fail with the default limit passes when
+        // constraints are relaxed
+        final JsonFactory unlimited = new JsonFactoryBuilder()
+                .streamReadConstraints(StreamReadConstraints.builder()
+                        .maxNestingDepth(Integer.MAX_VALUE).build())
+                .build();
+        JsonParser p = createParser(unlimited, MODE_INPUT_STREAM, createDeepNestedDoc(1050));
+        while (p.nextToken() != null) { }
+        p.close();
+    }
+
     private void _testMissingValueByEnablingFeature(boolean useStream) throws Exception {
         String DOC = "[ \"a\",,,,\"abc\", ] ";
 
@@ -181,5 +282,32 @@ public class ArrayParsingTest
         assertToken(JsonToken.END_ARRAY, jp.nextToken());
              
         jp.close();
+    }
+
+    private String createDeepNestedDoc(final int depth) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("[");
+        for (int i = 0; i < depth; i++) {
+            sb.append("{ \"a\": [");
+        }
+        sb.append(" \"val\" ");
+        for (int i = 0; i < depth; i++) {
+            sb.append("]}");
+        }
+        sb.append("]");
+        return sb.toString();
+    }
+
+    // Produces a document whose maximum nesting depth is exactly `depth`
+    private String createNestedArrayDoc(final int depth) {
+        StringBuilder sb = new StringBuilder(2 * depth + 8);
+        for (int i = 0; i < depth; i++) {
+            sb.append('[');
+        }
+        sb.append(" 42 ");
+        for (int i = 0; i < depth; i++) {
+            sb.append(']');
+        }
+        return sb.toString();
     }
 }

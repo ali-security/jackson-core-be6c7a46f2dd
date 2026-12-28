@@ -4,6 +4,7 @@ import java.io.IOException;
 
 import com.fasterxml.jackson.core.*;
 import com.fasterxml.jackson.core.async.AsyncTestBase;
+import com.fasterxml.jackson.core.exc.StreamConstraintsException;
 import com.fasterxml.jackson.core.testsupport.AsyncReaderWrapper;
 
 public class AsyncSimpleNestedTest extends AsyncTestBase
@@ -233,5 +234,95 @@ public class AsyncSimpleNestedTest extends AsyncTestBase
         } catch (JsonParseException e) {
             verifyException(e, "Unexpected close marker ']': expected '}'");
         }
+    }
+
+    /*
+    /**********************************************************************
+    /* Test methods, nesting depth limits
+    /**********************************************************************
+     */
+
+    // [core#943]: non-blocking parsers must enforce the maximum nesting depth too
+    public void testDeepNesting() throws Exception
+    {
+        byte[] data = _jsonDoc(_createDeepNestedDoc(1050));
+        for (int readSize : new int[] { 1000, 100, 3 }) {
+            _verifyDeepNestingFails(asyncForBytes(JSON_F, readSize, data, 0));
+            _verifyDeepNestingFails(asyncForByteBuffer(JSON_F, readSize, data, 0));
+        }
+    }
+
+    // Verify no false positives at the maximum depth, and that a custom
+    // limit configured via `StreamReadConstraints` is honored
+    public void testNestingDepthLimits() throws Exception
+    {
+        // exactly at the default maximum: must parse just fine
+        byte[] data = _jsonDoc(_createNestedArrayDoc(StreamReadConstraints.DEFAULT_MAX_DEPTH));
+        AsyncReaderWrapper r = asyncForBytes(JSON_F, 500, data, 0);
+        int arrays = 0;
+        JsonToken t;
+        while ((t = r.nextToken()) != null) {
+            if (t == JsonToken.START_ARRAY) {
+                ++arrays;
+            }
+        }
+        assertEquals(StreamReadConstraints.DEFAULT_MAX_DEPTH, arrays);
+        r.close();
+
+        // custom, lower limit: at the limit ok...
+        JsonFactory f = new JsonFactoryBuilder()
+                .streamReadConstraints(StreamReadConstraints.builder().maxNestingDepth(10).build())
+                .build();
+        r = asyncForBytes(f, 100, _jsonDoc(_createNestedArrayDoc(10)), 0);
+        while (r.nextToken() != null) { }
+        r.close();
+
+        // ... one deeper, not ok
+        r = asyncForBytes(f, 100, _jsonDoc(_createNestedArrayDoc(11)), 0);
+        try {
+            while (r.nextToken() != null) { }
+            fail("expected StreamConstraintsException");
+        } catch (StreamConstraintsException e) {
+            verifyException(e, "Depth (11) exceeds the maximum allowed nesting depth (10)");
+        }
+        r.close();
+    }
+
+    private void _verifyDeepNestingFails(AsyncReaderWrapper r) throws Exception
+    {
+        try {
+            while (r.nextToken() != null) { }
+            fail("expected StreamConstraintsException");
+        } catch (StreamConstraintsException e) {
+            verifyException(e, "Depth (1001) exceeds the maximum allowed nesting depth (1000)");
+        }
+        r.close();
+    }
+
+    private String _createDeepNestedDoc(final int depth) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("[");
+        for (int i = 0; i < depth; i++) {
+            sb.append("{ \"a\": [");
+        }
+        sb.append(" \"val\" ");
+        for (int i = 0; i < depth; i++) {
+            sb.append("]}");
+        }
+        sb.append("]");
+        return sb.toString();
+    }
+
+    // Produces a document whose maximum nesting depth is exactly `depth`
+    private String _createNestedArrayDoc(final int depth) {
+        StringBuilder sb = new StringBuilder(2 * depth + 8);
+        for (int i = 0; i < depth; i++) {
+            sb.append('[');
+        }
+        sb.append(" 42 ");
+        for (int i = 0; i < depth; i++) {
+            sb.append(']');
+        }
+        return sb.toString();
     }
 }
